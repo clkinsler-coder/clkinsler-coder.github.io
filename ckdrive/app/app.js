@@ -147,6 +147,7 @@ async function showLastingSetup() {
 }
 
 async function signOut() {
+  if (duplicateCleanup) { toast("Wait for duplicate cleanup to finish before signing out"); return; }
   if (lasting) { try { await launcher("/auth/signout", { method: "POST" }); } catch { } lasting = false; }
   else if (token) google.accounts.oauth2.revoke(token, () => { });
   token = null;
@@ -172,7 +173,7 @@ async function call(url, opts = {}, retried = false) {
   let r;
   for (let tries = 0; ; tries++) {
     try {
-      r = await fetch(url.startsWith("http") ? url : API + url, { method: opts.method || "GET", headers, body });
+      r = await fetch(url.startsWith("http") ? url : API + url, { method: opts.method || "GET", headers, body, signal: opts.timeout ? AbortSignal.timeout(opts.timeout) : undefined });
       if ((r.status === 429 || r.status >= 500) && tries < 3) { await new Promise(res => setTimeout(res, 1000 << tries)); continue; }
       break;
     } catch (e) {
@@ -200,9 +201,9 @@ const drive = {
       ...(extra.driveId ? { corpora: "drive", driveId: extra.driveId } : extra.corpora ? { corpora: extra.corpora } : {}) })),
   sharedDrives: async () => ((await call("/drives?pageSize=100&fields=" + encodeURIComponent("drives(id,name)"))).drives || [])
     .map(d => ({ id: d.id, name: d.name, mimeType: FOLDER, driveId: d.id, ownedByMe: false })),
-  get: id => call(`/files/${encodeURIComponent(id)}?fields=${encodeURIComponent(FIELDS)}`),
+  get: (id, timeout) => call(`/files/${encodeURIComponent(id)}?fields=${encodeURIComponent(FIELDS)}`, { timeout }),
   about: () => call("/about?fields=" + encodeURIComponent("user(displayName,emailAddress,photoLink),storageQuota(limit,usage)")),
-  patch: (id, json, extra = {}) => call(`/files/${encodeURIComponent(id)}?` + qs({ fields: FIELDS, ...extra }), { method: "PATCH", json }),
+  patch: (id, json, extra = {}, timeout) => call(`/files/${encodeURIComponent(id)}?` + qs({ fields: FIELDS, ...extra }), { method: "PATCH", json, timeout }),
   copy: f => call(`/files/${encodeURIComponent(f.id)}/copy?fields=${encodeURIComponent(FIELDS)}`, { method: "POST", json: { name: "Copy of " + f.name } }),
   folder: (name, parent) => call(`/files?fields=${encodeURIComponent(FIELDS)}`, { method: "POST", json: { name, mimeType: FOLDER, parents: [parent] } }),
   deleteForever: id => call(`/files/${encodeURIComponent(id)}`, { method: "DELETE" }),
@@ -254,6 +255,7 @@ const index = {
   loaded: false,
   busy: null,
   listeners: new Set(),
+  duplicateGroups: null,
 
   emit() { this.listeners.forEach(f => f()); },
 
@@ -297,7 +299,12 @@ const index = {
     } catch (e) { console.warn("index save", e); }
   },
 
+  removeFile(id) {
+    if (this.files.delete(id)) this.duplicateGroups = null;
+  },
+
   apply(f) {
+    this.duplicateGroups = null;
     if (f.mimeType === FOLDER) {
       if (f.trashed || !f.ownedByMe) this.folders.delete(f.id); else this.folders.set(f.id, { name: f.name, parents: f.parents || [] });
       return;
@@ -324,7 +331,7 @@ const index = {
       this.state = "scanning"; this.found = 0; this.emit();
       try {
         const start = (await drive.startToken()).startPageToken;
-        this.files.clear(); this.folders.clear();
+        this.files.clear(); this.folders.clear(); this.duplicateGroups = null;
         for (const op of ["=", "!="]) {
           let page = null;
           do {
@@ -347,33 +354,42 @@ const index = {
     await this.load();
     if (!this.token) return this.rebuild(false);
     return this.run(async () => {
-      let t = this.token;
+      let t = this.token, changed = false;
       for (; ;) {
         const r = await drive.changes(t, IDX_FIELDS);
         for (const c of r.changes || []) {
-          if (c.removed || !c.file) { this.files.delete(c.fileId); this.folders.delete(c.fileId); }
+          changed = true;
+          if (c.removed || !c.file) { this.removeFile(c.fileId); this.folders.delete(c.fileId); }
           else this.apply(c.file);
         }
         if (r.nextPageToken) t = r.nextPageToken; else { t = r.newStartPageToken || t; break; }
       }
+      changed ||= t !== this.token;
       this.token = t; this.updated = Date.now(); this.state = "ready";
-      await this.save(); this.emit();
+      if (changed) await this.save();
+      this.emit();
     });
   },
 
   matches(md5, size) { return [...this.files.values()].filter(f => f.md5 === md5 && f.size === size); },
 
   groups() {
-    const by = new Map();
+    if (this.duplicateGroups) return this.duplicateGroups;
+    const firstCopies = new Map(), duplicates = new Map();
     for (const f of this.files.values()) {
       const k = f.md5 + ":" + f.size;
-      if (!by.has(k)) by.set(k, []);
-      by.get(k).push(f);
+      const group = duplicates.get(k);
+      if (group) group.push(f);
+      else if (firstCopies.has(k)) {
+        duplicates.set(k, [firstCopies.get(k), f]);
+        firstCopies.delete(k);
+      } else firstCopies.set(k, f);
     }
-    return [...by.values()].filter(g => g.length > 1)
-      .map(g => ({ key: g[0].md5 + ":" + g[0].size, size: g[0].size, copies: g.sort((a, b) => a.modified - b.modified) }))
+    this.duplicateGroups = Array.from(duplicates, ([key, copies]) =>
+      ({ key, size: copies[0].size, copies: copies.sort((a, b) => a.modified - b.modified) }))
       .map(g => ({ ...g, wasted: g.size * (g.copies.length - 1) }))
       .sort((a, b) => b.wasted - a.wasted);
+    return this.duplicateGroups;
   },
 
   path(parents) {
@@ -912,7 +928,7 @@ async function selectionAction(act) {
   if (act === "all") { state.items.forEach(f => state.sel.add(f.id)); renderSelection(); return; }
   if (!files.length) return;
   if (act === "trash") return bulk("Moved to trash:", files, async f => {
-    await drive.patch(f.id, { trashed: true }); state.items = state.items.filter(x => x.id !== f.id); index.files.delete(f.id);
+    await drive.patch(f.id, { trashed: true }); state.items = state.items.filter(x => x.id !== f.id); index.removeFile(f.id);
   }, () => index.save());
   if (act === "restore") return bulk("Restored", files, async f => {
     await drive.patch(f.id, { trashed: false }); state.items = state.items.filter(x => x.id !== f.id);
@@ -995,6 +1011,7 @@ function queueThumb(el) {
   const pump = async () => {
     while (thumbsBusy < 6 && thumbQueue.length) {
       const t = thumbQueue.shift();
+      if (!t.isConnected) continue;
       thumbsBusy++;
       thumbUrl(t.dataset.thumb).then(url => { if (url && t.isConnected) showThumb(t, url); })
         .catch(() => { }).finally(() => { thumbsBusy--; pump(); });
@@ -1337,7 +1354,7 @@ function showMenu(f, x, y, opts = {}) {
     ["info", "Details", () => details(f)],
     "-",
     (f.ownedByMe || f.driveId) && ["delete", "Move to trash", async () => {
-      await drive.patch(f.id, { trashed: true }); dropItem(f.id); index.files.delete(f.id); toast(f.name + " moved to trash");
+      await drive.patch(f.id, { trashed: true }); dropItem(f.id); index.removeFile(f.id); toast(f.name + " moved to trash");
       if (opts.onTrash) opts.onTrash();
     }],
   ];
@@ -1597,6 +1614,72 @@ function announceNewDuplicates() {
 // ---------- Duplicates page ----------
 
 const keep = new Map();
+const duplicatePageSize = 25;
+let duplicatePage = 0;
+let lastReviewedGroups = null;
+let duplicateCleanup = null;
+
+function duplicateKeeper(group) {
+  return group.copies.find(copy => copy.id === keep.get(group.key)) || group.copies[0];
+}
+
+function cleanupPlan(groups, protectedGroups) {
+  return groups.flatMap(group => {
+    if (protectedGroups.has(group.key)) return [];
+    const keeper = duplicateKeeper(group);
+    return group.copies.filter(copy => copy.id !== keeper.id).map(copy => ({ key: group.key, keeper, copy }));
+  });
+}
+
+async function cleanDuplicates(plan) {
+  if (duplicateCleanup || !plan.length) return;
+  duplicateCleanup = { total: plan.length, checked: 0, moved: 0 };
+  try {
+    if (!await confirmBox(`Move ${plan.length} file${plan.length === 1 ? "" : "s"} to trash?`,
+      "Groups marked Keep all copies are protected. Each other group keeps the copy marked Keep.", "Move to trash", false)) return;
+    renderDuplicates();
+    await index.run(async () => {
+      const protectedGroups = new Set(store.get("dupProtected", []));
+      const keeperChecks = new Map();
+      const stopOnConnectionFailure = error => {
+        if (!error.code || error.code === 401 || error.code === 429 || error.code >= 500) duplicateCleanup.interrupted = true;
+        return false;
+      };
+      for (let start = 0; start < plan.length; start += 4) {
+        const batch = plan.slice(start, start + 4);
+        await Promise.all(batch.map(async ({ key, keeper, copy }) => {
+          if (protectedGroups.has(key) || !index.files.has(copy.id)) return;
+          if (!keeperChecks.has(key)) keeperChecks.set(key, drive.get(keeper.id, 20000).then(file =>
+            !file.trashed && file.ownedByMe && file.md5Checksum === keeper.md5 && Number(file.size) === keeper.size
+          ).catch(stopOnConnectionFailure));
+          if (!await keeperChecks.get(key) || duplicateCleanup.interrupted) return;
+          try {
+            await drive.patch(copy.id, { trashed: true }, { fields: "id" }, 20000);
+            index.removeFile(copy.id);
+            duplicateCleanup.moved++;
+          } catch (e) { stopOnConnectionFailure(e); }
+        }));
+        duplicateCleanup.checked += batch.length;
+        const progress = $("#duplicate-cleanup");
+        if (progress) progress.textContent = cleanupProgress();
+        if (duplicateCleanup.interrupted) break;
+      }
+      if (duplicateCleanup.moved) await index.save();
+    });
+    const { moved, total, interrupted } = duplicateCleanup;
+    toast((interrupted ? "Connection interrupted · " : "") + `Moved ${moved} to Trash` +
+      (moved < total ? ` · ${total - moved} left untouched` : ""));
+  } catch (e) {
+    toast("Duplicate cleanup stopped: " + e.message);
+  } finally {
+    duplicateCleanup = null;
+    index.emit();
+  }
+}
+
+function cleanupProgress() {
+  return duplicateCleanup ? `Cleanup: ${duplicateCleanup.checked} of ${duplicateCleanup.total} processed · ${duplicateCleanup.moved} moved to Trash` : "";
+}
 
 function renderDuplicates() {
   if (state.view !== "duplicates") return;
@@ -1610,42 +1693,63 @@ function renderDuplicates() {
   if (index.state === "failed") { c.innerHTML = `<div class="empty error">${esc(index.error)}</div>`; return; }
   if (index.state !== "ready") { c.innerHTML = `<div class="empty">Loading…</div>`; return; }
   const groups = index.groups();
-  markDuplicatesSeen(groups);
+  if (lastReviewedGroups !== groups) {
+    markDuplicatesSeen(groups);
+    lastReviewedGroups = groups;
+  }
   if (!groups.length) {
     c.innerHTML = `<div class="empty"><span class="ms">check_circle</span>No duplicates in your Drive<br><small>${index.files.size} files checked · ${fmtWhen(index.updated)}</small></div>`;
     return;
   }
-  const extras = g => { const k = keep.get(g.key) || g.copies[0].id; return g.copies.filter(x => x.id !== k); };
-  const wasted = groups.reduce((s, g) => s + g.wasted, 0);
-  c.innerHTML = `<div class="dup-head"><div class="grow">${groups.length} sets of identical files · ${fmtSize(wasted)} taken by extra copies
-      <small>${index.files.size} files checked · last checked ${fmtWhen(index.updated)}. The oldest copy is kept unless you pick another.</small></div>
-      <button class="btn primary" id="trash-all">Trash all extras</button></div>` +
-    groups.map(g => {
-      const k = keep.get(g.key) || g.copies[0].id;
+  const protectedGroups = new Set(store.get("dupProtected", []));
+  const protectedCount = groups.filter(g => protectedGroups.has(g.key)).length;
+  const disabled = duplicateCleanup ? "disabled" : "";
+  const pages = Math.ceil(groups.length / duplicatePageSize);
+  duplicatePage = Math.min(duplicatePage, pages - 1);
+  const start = duplicatePage * duplicatePageSize;
+  c.innerHTML = `<div class="dup-head"><div class="grow">${groups.length} groups · ${protectedCount} protected
+      <small>${index.files.size} files checked · last checked ${fmtWhen(index.updated)}</small>
+      <small id="duplicate-cleanup" role="status">${cleanupProgress()}</small></div>
+      <button class="btn primary" id="trash-all" ${protectedCount === groups.length ? "disabled" : disabled}>Trash unprotected extras</button></div>` +
+    groups.slice(start, start + duplicatePageSize).map(g => {
+      const isProtected = protectedGroups.has(g.key);
+      const k = duplicateKeeper(g).id;
       return `<div class="group" data-key="${esc(g.key)}">
-        <div class="gh"><span class="gthumb" data-thumb="${esc(g.copies[0].id)}"><span class="ms">content_copy</span></span>${g.copies.length} copies · ${fmtSize(g.size)} each</div>
-        ${g.copies.map(e => `<label class="copy"><input type="radio" name="k-${esc(g.key)}" value="${esc(e.id)}" ${e.id === k ? "checked" : ""}>
+        <div class="gh"><span class="gthumb" data-thumb="${esc(g.copies[0].id)}"><span class="ms">content_copy</span></span>${g.copies.length} copies · ${fmtSize(g.size)} each${isProtected ? " · Protected" : ""}</div>
+        ${g.copies.map(e => `<label class="copy"><input type="radio" name="k-${esc(g.key)}" value="${esc(e.id)}" ${e.id === k ? "checked" : ""} ${isProtected ? "disabled" : disabled}>
           <div class="info">${esc(e.name)}<small>${esc(index.path(e.parents))} · ${fmtWhen(e.modified)}</small></div>
-          ${e.id === k ? `<span class="keep">KEEP</span>` : ""}</label>`).join("")}
-        <div class="ga"><button class="btn" data-trash="${esc(g.key)}">Trash ${g.copies.length - 1} extra</button></div></div>`;
-    }).join("");
+          ${!isProtected && e.id === k ? `<span class="keep">KEEP</span>` : ""}</label>`).join("")}
+        <div class="ga"><button class="btn" data-protect aria-pressed="${isProtected}" ${disabled}>${isProtected ? "Allow cleanup" : "Keep all copies"}</button>
+        ${isProtected ? "" : `<button class="btn" data-trash ${disabled}>Trash ${g.copies.length - 1} extra</button>`}</div></div>`;
+    }).join("") + (pages > 1 ? `<nav class="dup-head" aria-label="Duplicate groups">
+      <button class="btn" id="dup-prev" ${duplicatePage === 0 ? "disabled" : ""}>Previous</button>
+      <span>Page ${duplicatePage + 1} of ${pages}</span>
+      <button class="btn" id="dup-next" ${duplicatePage + 1 === pages ? "disabled" : ""}>Next</button></nav>` : "");
   loadThumbs(c);
-  c.querySelectorAll(".group input[type=radio]").forEach(r => r.onchange = () => {
-    keep.set(r.closest(".group").dataset.key, r.value); renderDuplicates();
+  const changePage = delta => { duplicatePage += delta; renderDuplicates(); c.scrollTop = 0; };
+  if (pages > 1) {
+    $("#dup-prev").onclick = () => changePage(-1);
+    $("#dup-next").onclick = () => changePage(1);
+  }
+  $("#trash-all").onclick = () => cleanDuplicates(cleanupPlan(groups, protectedGroups));
+  c.querySelectorAll(".group").forEach(el => {
+    const key = el.dataset.key;
+    el.querySelectorAll("input[type=radio]").forEach(r => r.onchange = () => {
+      if (duplicateCleanup) return;
+      keep.set(key, r.value);
+      $(".keep", el)?.remove();
+      r.closest(".copy").insertAdjacentHTML("beforeend", '<span class="keep">KEEP</span>');
+    });
+    $("[data-protect]", el).onclick = () => {
+      if (duplicateCleanup) return;
+      if (!protectedGroups.delete(key)) protectedGroups.add(key);
+      try { localStorage.setItem("ckdrive.dupProtected", JSON.stringify([...protectedGroups])); }
+      catch { toast("Couldn't save this group's protection"); return; }
+      renderDuplicates();
+    };
+    const button = $("[data-trash]", el);
+    if (button) button.onclick = () => cleanDuplicates(cleanupPlan([groups.find(g => g.key === key)], protectedGroups));
   });
-  const trash = async list => {
-    if (!await confirmBox(`Move ${list.length} file${list.length === 1 ? "" : "s"} to trash?`,
-      "The copy marked KEEP in each set stays. Trashed files can be restored from Trash for 30 days.", "Move to trash", false)) return;
-    let n = 0;
-    for (const e of list) {
-      try { await drive.patch(e.id, { trashed: true }); index.files.delete(e.id); n++; } catch { }
-    }
-    await index.save();
-    toast(`Moved ${n} duplicate${n === 1 ? "" : "s"} to trash` + (n < list.length ? ` · ${list.length - n} failed` : ""));
-    index.emit();
-  };
-  $("#trash-all").onclick = () => trash(groups.flatMap(extras));
-  c.querySelectorAll("[data-trash]").forEach(b => b.onclick = () => trash(extras(groups.find(g => g.key === b.dataset.trash))));
 }
 
 // ---------- Wiring ----------
@@ -1685,7 +1789,7 @@ const MY_VERSION = document.querySelector('meta[name="ckdrive-version"]')?.conte
 let updateWaiting = false;
 
 function safeToReload() {
-  return !queue.some(q => !q.done && !q.error) && !$("#modal-root").children.length && !$("#viewer") && !state.sel.size;
+  return !duplicateCleanup && !queue.some(q => !q.done && !q.error) && !$("#modal-root").children.length && !$("#viewer") && !state.sel.size;
 }
 
 function reloadNow() {

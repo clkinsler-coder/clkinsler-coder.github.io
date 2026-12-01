@@ -256,7 +256,7 @@ tr.row:not(.sel) .check .box, .card:not(.sel) .check .box { font-variation-setti
 .copy .info { flex: 1; min-width: 0; }
 .copy .info small { display: block; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .copy .keep { color: var(--primary); font-size: 12px; font-weight: 600; }
-.group .ga { display: flex; justify-content: flex-end; margin-top: 4px; }
+.group .ga { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; margin-top: 4px; }
 
 /* Upload queue panel */
 .uploads {
