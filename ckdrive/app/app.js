@@ -24,15 +24,15 @@ const LAUNCHER = location.hostname === "localhost";
 let lasting = false; // signed in through the Windows app
 
 async function launcher(path, opts = {}) {
-  const r = await fetch(path, { method: opts.method || "GET", body: opts.body, headers: { "X-CKDrive": "1" }, cache: "no-store" });
+  const r = await fetch(path, { method: opts.method || "GET", body: opts.body, headers: { "X-CKDrive": "1" }, cache: "no-store", signal: opts.signal });
   let j = {};
   try { j = await r.json(); } catch { }
   if (!r.ok) { const e = new Error(j.error || "CK Drive app error " + r.status); e.code = r.status; throw e; }
   return j;
 }
 
-async function launcherToken() {
-  const t = await launcher("/auth/token");
+async function launcherToken(signal) {
+  const t = await launcher("/auth/token", { signal });
   token = t.access_token;
   tokenExpires = Date.now() + Math.max(60, t.expires_in) * 1000;
   return token;
@@ -66,9 +66,9 @@ function initGoogle() {
     },
     error_callback: e => {
       // Browsers block Google's sign-in popup unless it follows a click; ask for one instead of failing.
-      if (e.type === "popup_failed_to_open") { showReconnect(); return; }
       const waiters = tokenWaiters; tokenWaiters = [];
       waiters.forEach(w => w.reject(new Error(e.message || e.type || "Sign-in was closed")));
+      if (e.type === "popup_failed_to_open") showReconnect();
     },
   });
 }
@@ -92,15 +92,17 @@ function showReconnect() {
   });
 }
 
-async function getToken() {
+async function getToken({ signal, allowPrompt = true } = {}) {
+  signal?.throwIfAborted();
   if (token && tokenExpires > Date.now() + 60000) return token;
   token = null;
   if (lasting) {
-    try { return await launcherToken(); } catch (e) {
+    try { return await launcherToken(signal); } catch (e) {
       if (e.code !== 401) throw e;
       lasting = false; // access was removed in the Google account: sign in again
     }
   }
+  if (!allowPrompt) throw new DriveError(401, "Reconnect to Google before trying again");
   return requestToken("");
 }
 
@@ -162,7 +164,7 @@ async function signOut() {
 class DriveError extends Error { constructor(code, msg) { super(msg); this.code = code; } }
 
 async function call(url, opts = {}, retried = false) {
-  const t = await getToken();
+  const t = await getToken(opts);
   const headers = Object.assign({ Authorization: "Bearer " + t }, opts.headers || {});
   let body = opts.body;
   if (opts.json !== undefined) { headers["Content-Type"] = "application/json; charset=UTF-8"; body = JSON.stringify(opts.json); }
@@ -173,10 +175,11 @@ async function call(url, opts = {}, retried = false) {
   let r;
   for (let tries = 0; ; tries++) {
     try {
-      r = await fetch(url.startsWith("http") ? url : API + url, { method: opts.method || "GET", headers, body, signal: opts.timeout ? AbortSignal.timeout(opts.timeout) : undefined });
-      if ((r.status === 429 || r.status >= 500) && tries < 3) { await new Promise(res => setTimeout(res, 1000 << tries)); continue; }
+      r = await fetch(url.startsWith("http") ? url : API + url, { method: opts.method || "GET", headers, body, signal: opts.signal });
+      if (!opts.signal && (r.status === 429 || r.status >= 500) && tries < 3) { await new Promise(res => setTimeout(res, 1000 << tries)); continue; }
       break;
     } catch (e) {
+      if (opts.signal) throw e;
       if (tries >= 3) throw new Error("Can't reach Google. Check the internet connection");
       await new Promise(res => setTimeout(res, 1000 << tries));
     }
@@ -201,9 +204,9 @@ const drive = {
       ...(extra.driveId ? { corpora: "drive", driveId: extra.driveId } : extra.corpora ? { corpora: extra.corpora } : {}) })),
   sharedDrives: async () => ((await call("/drives?pageSize=100&fields=" + encodeURIComponent("drives(id,name)"))).drives || [])
     .map(d => ({ id: d.id, name: d.name, mimeType: FOLDER, driveId: d.id, ownedByMe: false })),
-  get: (id, timeout) => call(`/files/${encodeURIComponent(id)}?fields=${encodeURIComponent(FIELDS)}`, { timeout }),
+  get: (id, opts = {}, fields = FIELDS) => call(`/files/${encodeURIComponent(id)}?` + qs({ fields }), opts),
   about: () => call("/about?fields=" + encodeURIComponent("user(displayName,emailAddress,photoLink),storageQuota(limit,usage)")),
-  patch: (id, json, extra = {}, timeout) => call(`/files/${encodeURIComponent(id)}?` + qs({ fields: FIELDS, ...extra }), { method: "PATCH", json, timeout }),
+  patch: (id, json, extra = {}, opts = {}) => call(`/files/${encodeURIComponent(id)}?` + qs({ fields: FIELDS, ...extra }), { ...opts, method: "PATCH", json }),
   copy: f => call(`/files/${encodeURIComponent(f.id)}/copy?fields=${encodeURIComponent(FIELDS)}`, { method: "POST", json: { name: "Copy of " + f.name } }),
   folder: (name, parent) => call(`/files?fields=${encodeURIComponent(FIELDS)}`, { method: "POST", json: { name, mimeType: FOLDER, parents: [parent] } }),
   deleteForever: id => call(`/files/${encodeURIComponent(id)}`, { method: "DELETE" }),
@@ -256,6 +259,8 @@ const index = {
   busy: null,
   listeners: new Set(),
   duplicateGroups: null,
+  awaitingTrashChanges: new Set(),
+  syncing: null,
 
   emit() { this.listeners.forEach(f => f()); },
 
@@ -303,7 +308,16 @@ const index = {
     if (this.files.delete(id)) this.duplicateGroups = null;
   },
 
+  recordTrashedCopy(id) {
+    this.awaitingTrashChanges.add(id);
+    this.removeFile(id);
+  },
+
   apply(f) {
+    if (this.awaitingTrashChanges.has(f.id)) {
+      if (!f.trashed) return;
+      this.awaitingTrashChanges.delete(f.id);
+    }
     this.duplicateGroups = null;
     if (f.mimeType === FOLDER) {
       if (f.trashed || !f.ownedByMe) this.folders.delete(f.id); else this.folders.set(f.id, { name: f.name, parents: f.parents || [] });
@@ -350,7 +364,12 @@ const index = {
     });
   },
 
-  async sync() {
+  sync() {
+    if (!this.syncing) this.syncing = this.syncChanges().finally(() => { this.syncing = null; });
+    return this.syncing;
+  },
+
+  async syncChanges() {
     await this.load();
     if (!this.token) return this.rebuild(false);
     return this.run(async () => {
@@ -359,7 +378,11 @@ const index = {
         const r = await drive.changes(t, IDX_FIELDS);
         for (const c of r.changes || []) {
           changed = true;
-          if (c.removed || !c.file) { this.removeFile(c.fileId); this.folders.delete(c.fileId); }
+          if (c.removed || !c.file) {
+            this.awaitingTrashChanges.delete(c.fileId);
+            this.removeFile(c.fileId);
+            this.folders.delete(c.fileId);
+          }
           else this.apply(c.file);
         }
         if (r.nextPageToken) t = r.nextPageToken; else { t = r.newStartPageToken || t; break; }
@@ -1618,6 +1641,7 @@ const duplicatePageSize = 25;
 let duplicatePage = 0;
 let lastReviewedGroups = null;
 let duplicateCleanup = null;
+let duplicateCleanupResult = "";
 
 function duplicateKeeper(group) {
   return group.copies.find(copy => copy.id === keep.get(group.key)) || group.copies[0];
@@ -1633,47 +1657,85 @@ function cleanupPlan(groups, protectedGroups) {
 
 async function cleanDuplicates(plan) {
   if (duplicateCleanup || !plan.length) return;
-  duplicateCleanup = { total: plan.length, checked: 0, moved: 0 };
+  const cleanup = {
+    total: plan.length, checked: 0, moved: 0, already: 0,
+    groups: new Set(plan.map(entry => entry.key)), controller: new AbortController(),
+  };
+  duplicateCleanup = cleanup;
   try {
     if (!await confirmBox(`Move ${plan.length} file${plan.length === 1 ? "" : "s"} to trash?`,
       "Groups marked Keep all copies are protected. Each other group keeps the copy marked Keep.", "Move to trash", false)) return;
+    duplicateCleanupResult = "";
     renderDuplicates();
-    await index.run(async () => {
-      const protectedGroups = new Set(store.get("dupProtected", []));
-      const keeperChecks = new Map();
-      const stopOnConnectionFailure = error => {
-        if (!error.code || error.code === 401 || error.code === 429 || error.code >= 500) duplicateCleanup.interrupted = true;
-        return false;
-      };
-      for (let start = 0; start < plan.length; start += 4) {
-        const batch = plan.slice(start, start + 4);
-        await Promise.all(batch.map(async ({ key, keeper, copy }) => {
-          if (protectedGroups.has(key) || !index.files.has(copy.id)) return;
-          if (!keeperChecks.has(key)) keeperChecks.set(key, drive.get(keeper.id, 20000).then(file =>
-            !file.trashed && file.ownedByMe && file.md5Checksum === keeper.md5 && Number(file.size) === keeper.size
-          ).catch(stopOnConnectionFailure));
-          if (!await keeperChecks.get(key) || duplicateCleanup.interrupted) return;
-          try {
-            await drive.patch(copy.id, { trashed: true }, { fields: "id" }, 20000);
-            index.removeFile(copy.id);
-            duplicateCleanup.moved++;
-          } catch (e) { stopOnConnectionFailure(e); }
-        }));
-        duplicateCleanup.checked += batch.length;
-        const progress = $("#duplicate-cleanup");
-        if (progress) progress.textContent = cleanupProgress();
-        if (duplicateCleanup.interrupted) break;
-      }
-      if (duplicateCleanup.moved) await index.save();
+    const protectedGroups = new Set(store.get("dupProtected", []));
+    const keeperChecks = new Map();
+    const fields = "id,ownedByMe,trashed,md5Checksum,size";
+    const matches = (actual, copy) => actual.ownedByMe && actual.md5Checksum === copy.md5 && Number(actual.size) === copy.size;
+    const requestOptions = () => ({
+      allowPrompt: false,
+      signal: AbortSignal.any([cleanup.controller.signal, AbortSignal.timeout(15000)]),
     });
-    const { moved, total, interrupted } = duplicateCleanup;
-    toast((interrupted ? "Connection interrupted · " : "") + `Moved ${moved} to Trash` +
-      (moved < total ? ` · ${total - moved} left untouched` : ""));
+    const recordFailure = error => {
+      if (!error.code || error.code === 401 || error.code === 429 || error.code >= 500) cleanup.error ||= error;
+      else if (error.code === 403) cleanup.issue ||= "Drive denied access to a file";
+      return null;
+    };
+    for (let start = 0; start < plan.length; start += 4) {
+      if (cleanup.controller.signal.aborted || cleanup.error) break;
+      const batch = plan.slice(start, start + 4);
+      await Promise.all(batch.map(async ({ key, keeper, copy }) => {
+        if (protectedGroups.has(key)) return;
+        if (!keeperChecks.has(key)) {
+          keeperChecks.set(key, drive.get(keeper.id, requestOptions(), fields).catch(recordFailure));
+        }
+        const kept = await keeperChecks.get(key);
+        if (cleanup.controller.signal.aborted || cleanup.error) return;
+        if (!kept || kept.trashed || !matches(kept, keeper)) {
+          cleanup.issue ||= "The copy marked Keep could not be verified";
+          return;
+        }
+        try {
+          const candidate = await drive.get(copy.id, requestOptions(), fields);
+          if (!matches(candidate, copy)) {
+            cleanup.issue ||= "A copy no longer matches the duplicate list";
+            return;
+          }
+          if (candidate.trashed) {
+            index.recordTrashedCopy(copy.id);
+            cleanup.already++;
+            return;
+          }
+          if (cleanup.controller.signal.aborted || cleanup.error) return;
+          await drive.patch(copy.id, { trashed: true }, { fields: "id" }, requestOptions());
+          index.recordTrashedCopy(copy.id);
+          cleanup.moved++;
+        } catch (error) { recordFailure(error); }
+      }));
+      cleanup.checked += batch.length;
+      const progress = $("#duplicate-cleanup");
+      if (progress) progress.textContent = cleanupProgress();
+    }
+    const { moved, already, total, error } = cleanup;
+    const prefix = cleanup.controller.signal.aborted ? "Stopped · " : error?.code === 401 ? "Sign-in expired · " :
+      error ? "Drive request stopped responding or failed · " : "";
+    const remaining = total - moved - already;
+    duplicateCleanupResult = prefix + `Moved ${moved} to Trash` + (already ? ` · ${already} already in Trash` : "") +
+      (remaining ? ` · ${remaining} not confirmed` : "") +
+      (!prefix && cleanup.issue ? ` · ${cleanup.issue}` : "");
+    toast(duplicateCleanupResult);
+    if (error?.code === 401) showReconnect();
   } catch (e) {
-    toast("Duplicate cleanup stopped: " + e.message);
+    duplicateCleanupResult = "Duplicate cleanup stopped: " + e.message;
+    toast(duplicateCleanupResult);
   } finally {
     duplicateCleanup = null;
     index.emit();
+    // The Drive change feed persists confirmed removals. The review screen can update before that work finishes.
+    if ((cleanup.moved || cleanup.already) && index.token) {
+      const catchUp = () => index.sync().catch(() => {});
+      if (index.syncing) index.syncing.then(catchUp, catchUp);
+      else catchUp();
+    }
   }
 }
 
@@ -1698,7 +1760,8 @@ function renderDuplicates() {
     lastReviewedGroups = groups;
   }
   if (!groups.length) {
-    c.innerHTML = `<div class="empty"><span class="ms">check_circle</span>No duplicates in your Drive<br><small>${index.files.size} files checked · ${fmtWhen(index.updated)}</small></div>`;
+    c.innerHTML = `<div class="empty"><span class="ms">check_circle</span>No duplicates in your Drive<br><small>${index.files.size} files checked · ${fmtWhen(index.updated)}</small>
+      <small role="status">${esc(duplicateCleanupResult)}</small></div>`;
     return;
   }
   const protectedGroups = new Set(store.get("dupProtected", []));
@@ -1709,18 +1772,20 @@ function renderDuplicates() {
   const start = duplicatePage * duplicatePageSize;
   c.innerHTML = `<div class="dup-head"><div class="grow">${groups.length} groups · ${protectedCount} protected
       <small>${index.files.size} files checked · last checked ${fmtWhen(index.updated)}</small>
-      <small id="duplicate-cleanup" role="status">${cleanupProgress()}</small></div>
+      <small id="duplicate-cleanup" role="status">${esc(cleanupProgress() || duplicateCleanupResult)}</small></div>
+      ${duplicateCleanup ? '<button class="btn" id="stop-duplicate-cleanup">Stop cleanup</button>' : ""}
       <button class="btn primary" id="trash-all" ${protectedCount === groups.length ? "disabled" : disabled}>Trash unprotected extras</button></div>` +
     groups.slice(start, start + duplicatePageSize).map(g => {
       const isProtected = protectedGroups.has(g.key);
+      const locked = duplicateCleanup?.groups.has(g.key) ? "disabled" : "";
       const k = duplicateKeeper(g).id;
       return `<div class="group" data-key="${esc(g.key)}">
         <div class="gh"><span class="gthumb" data-thumb="${esc(g.copies[0].id)}"><span class="ms">content_copy</span></span>${g.copies.length} copies · ${fmtSize(g.size)} each${isProtected ? " · Protected" : ""}</div>
-        ${g.copies.map(e => `<div class="copy"><label><input type="radio" name="k-${esc(g.key)}" value="${esc(e.id)}" ${e.id === k ? "checked" : ""} ${isProtected ? "disabled" : disabled}>
+        ${g.copies.map(e => `<div class="copy"><label><input type="radio" name="k-${esc(g.key)}" value="${esc(e.id)}" ${e.id === k ? "checked" : ""} ${isProtected ? "disabled" : locked}>
           <span class="info">${esc(e.name)}<small>${esc(index.path(e.parents))} · ${fmtWhen(e.modified)}</small></span>
           ${!isProtected && e.id === k ? `<span class="keep">KEEP</span>` : ""}</label>
           <a class="dup-open" href="${esc(linkFor(e))}" target="_blank" rel="noopener" aria-label="Open ${esc(e.name)} in Google Drive">Open</a></div>`).join("")}
-        <div class="ga"><button class="btn" data-protect aria-pressed="${isProtected}" ${disabled}>${isProtected ? "Allow cleanup" : "Keep all copies"}</button>
+        <div class="ga"><button class="btn" data-protect aria-pressed="${isProtected}" ${locked}>${isProtected ? "Allow cleanup" : "Keep all copies"}</button>
         ${isProtected ? "" : `<button class="btn" data-trash ${disabled}>Trash ${g.copies.length - 1} extra</button>`}</div></div>`;
     }).join("") + (pages > 1 ? `<nav class="dup-head" aria-label="Duplicate groups">
       <button class="btn" id="dup-prev" ${duplicatePage === 0 ? "disabled" : ""}>Previous</button>
@@ -1732,17 +1797,19 @@ function renderDuplicates() {
     $("#dup-prev").onclick = () => changePage(-1);
     $("#dup-next").onclick = () => changePage(1);
   }
+  const stop = $("#stop-duplicate-cleanup");
+  if (stop) stop.onclick = () => { duplicateCleanup?.controller.abort(); stop.disabled = true; };
   $("#trash-all").onclick = () => cleanDuplicates(cleanupPlan(groups, protectedGroups));
   c.querySelectorAll(".group").forEach(el => {
     const key = el.dataset.key;
     el.querySelectorAll("input[type=radio]").forEach(r => r.onchange = () => {
-      if (duplicateCleanup) return;
+      if (duplicateCleanup?.groups.has(key)) return;
       keep.set(key, r.value);
       $(".keep", el)?.remove();
       r.closest("label").insertAdjacentHTML("beforeend", '<span class="keep">KEEP</span>');
     });
     $("[data-protect]", el).onclick = () => {
-      if (duplicateCleanup) return;
+      if (duplicateCleanup?.groups.has(key)) return;
       if (!protectedGroups.delete(key)) protectedGroups.add(key);
       try { localStorage.setItem("ckdrive.dupProtected", JSON.stringify([...protectedGroups])); }
       catch { toast("Couldn't save this group's protection"); return; }
@@ -1880,7 +1947,7 @@ function wire() {
     if (!await confirmBox("Empty trash?", "Everything in Trash will be deleted forever. This can't be undone.", "Delete forever")) return;
     await drive.emptyTrash(); state.items = []; renderList(); toast("Trash emptied");
   });
-  $("#rescan").onclick = () => guard("Couldn't scan Drive", () => index.rebuild());
+  $("#rescan").onclick = () => duplicateCleanup ? toast("Finish or stop cleanup before rescanning") : guard("Couldn't scan Drive", () => index.rebuild());
 
   $("#new-btn").onclick = e => { e.stopPropagation(); const m = $("#new-menu"); const was = m.classList.contains("hidden"); hideMenus(); if (was) m.classList.remove("hidden"); };
   $("#new-menu").onclick = e => {
