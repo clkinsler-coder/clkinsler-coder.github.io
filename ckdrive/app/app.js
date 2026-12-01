@@ -478,7 +478,7 @@ function iconHtml(f, big = false) {
   const label = t.t ? `<b class="${t.t.length <= 1 ? "one" : t.t.length <= 3 ? "" : "four"}">${esc(t.t)}</b>` : `<span class="ms">${t.i}</span>`;
   return `<span class="tt${big ? " big" : ""}${t.t ? " lbl" : ""}" style="--c:${t.c}">${label}</span>`;
 }const isNative = f => (f.mimeType || "").startsWith(NATIVE) && f.mimeType !== FOLDER;
-const linkFor = f => f.webViewLink || "https://drive.google.com/open?id=" + f.id;
+const linkFor = f => f.webViewLink || "https://drive.google.com/open?id=" + encodeURIComponent(f.id);
 
 function exportFor(f) {
   const m = {
@@ -1716,9 +1716,10 @@ function renderDuplicates() {
       const k = duplicateKeeper(g).id;
       return `<div class="group" data-key="${esc(g.key)}">
         <div class="gh"><span class="gthumb" data-thumb="${esc(g.copies[0].id)}"><span class="ms">content_copy</span></span>${g.copies.length} copies · ${fmtSize(g.size)} each${isProtected ? " · Protected" : ""}</div>
-        ${g.copies.map(e => `<label class="copy"><input type="radio" name="k-${esc(g.key)}" value="${esc(e.id)}" ${e.id === k ? "checked" : ""} ${isProtected ? "disabled" : disabled}>
-          <div class="info">${esc(e.name)}<small>${esc(index.path(e.parents))} · ${fmtWhen(e.modified)}</small></div>
-          ${!isProtected && e.id === k ? `<span class="keep">KEEP</span>` : ""}</label>`).join("")}
+        ${g.copies.map(e => `<div class="copy"><label><input type="radio" name="k-${esc(g.key)}" value="${esc(e.id)}" ${e.id === k ? "checked" : ""} ${isProtected ? "disabled" : disabled}>
+          <span class="info">${esc(e.name)}<small>${esc(index.path(e.parents))} · ${fmtWhen(e.modified)}</small></span>
+          ${!isProtected && e.id === k ? `<span class="keep">KEEP</span>` : ""}</label>
+          <a class="dup-open" href="${esc(linkFor(e))}" target="_blank" rel="noopener" aria-label="Open ${esc(e.name)} in Google Drive">Open</a></div>`).join("")}
         <div class="ga"><button class="btn" data-protect aria-pressed="${isProtected}" ${disabled}>${isProtected ? "Allow cleanup" : "Keep all copies"}</button>
         ${isProtected ? "" : `<button class="btn" data-trash ${disabled}>Trash ${g.copies.length - 1} extra</button>`}</div></div>`;
     }).join("") + (pages > 1 ? `<nav class="dup-head" aria-label="Duplicate groups">
@@ -1738,7 +1739,7 @@ function renderDuplicates() {
       if (duplicateCleanup) return;
       keep.set(key, r.value);
       $(".keep", el)?.remove();
-      r.closest(".copy").insertAdjacentHTML("beforeend", '<span class="keep">KEEP</span>');
+      r.closest("label").insertAdjacentHTML("beforeend", '<span class="keep">KEEP</span>');
     });
     $("[data-protect]", el).onclick = () => {
       if (duplicateCleanup) return;
