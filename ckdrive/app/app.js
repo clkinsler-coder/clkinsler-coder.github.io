@@ -566,11 +566,11 @@ function ask(title, initial, confirm) {
   });
 }
 
-function confirmBox(title, text, label, danger = true) {
+function confirmBox(title, text, label, danger = true, detail = "") {
   return new Promise(res => {
     let done = false;
     modal({
-      title, body: `<p>${esc(text)}</p>`,
+      title, body: (detail ? `<p><strong>${esc(detail)}</strong></p>` : "") + `<p>${esc(text)}</p>`,
       actions: [{ label: "Cancel" }, { label, primary: !danger, danger, run: () => { done = true; res(true); } }],
       onClose: () => { if (!done) res(false); },
     });
@@ -1804,8 +1804,11 @@ async function cleanDuplicates(plan) {
   };
   duplicateCleanup = cleanup;
   try {
-    if (!await confirmBox(`Move ${plan.length} file${plan.length === 1 ? "" : "s"} to trash?`,
-      "Groups marked Keep all copies are protected. Each other group keeps the copy marked Keep.", "Move to trash", false)) return;
+    const selectedSize = fmtSize(plan.reduce((total, { copy }) => total + copy.size, 0));
+    if (!await confirmBox(`Move ${plan.length.toLocaleString()} file${plan.length === 1 ? "" : "s"} to Trash?`,
+      "Groups marked Keep all copies are protected. Each other group keeps the copy marked Keep. " +
+      "Files in Trash count toward Drive storage until permanently deleted.", "Move to trash", false,
+      `${selectedSize} in selected copies · estimated space savings after permanent deletion`)) return;
     duplicateCleanupResult = "";
     renderDuplicates();
     const protectedGroups = new Set(store.get("dupProtected", []));
