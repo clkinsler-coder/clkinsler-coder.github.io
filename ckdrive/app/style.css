@@ -354,3 +354,10 @@ tr.row:hover .check > .lt, .card:hover .check > .lt, .sel .check > .lt, .selecti
 #sort-menu button.on { font-weight: 600; }
 #sort-menu button small { display: block; font-weight: 400; color: var(--muted); font-size: 12px; }
 #sort-menu .grow { flex: 1; }
+
+.cleanup-search { width: 100%; }
+.cleanup-history-files h3 { margin: 16px 0 6px; font-size: 14px; }
+.cleanup-history-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 0; border-bottom: 1px solid var(--surface-2); }
+.cleanup-history-row .grow { flex: 1 1 180px; overflow-wrap: anywhere; }
+.cleanup-history-row small { display: block; color: var(--muted); }
+.cleanup-history-pages { display: flex; gap: 8px; margin-top: 12px; }

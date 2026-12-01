@@ -205,7 +205,7 @@ const drive = {
   sharedDrives: async () => ((await call("/drives?pageSize=100&fields=" + encodeURIComponent("drives(id,name)"))).drives || [])
     .map(d => ({ id: d.id, name: d.name, mimeType: FOLDER, driveId: d.id, ownedByMe: false })),
   get: (id, opts = {}, fields = FIELDS) => call(`/files/${encodeURIComponent(id)}?` + qs({ fields }), opts),
-  about: () => call("/about?fields=" + encodeURIComponent("user(displayName,emailAddress,photoLink),storageQuota(limit,usage)")),
+  about: (opts = {}) => call("/about?fields=" + encodeURIComponent("user(displayName,emailAddress,photoLink),storageQuota(limit,usage)"), opts),
   patch: (id, json, extra = {}, opts = {}) => call(`/files/${encodeURIComponent(id)}?` + qs({ fields: FIELDS, ...extra }), { ...opts, method: "PATCH", json }),
   copy: f => call(`/files/${encodeURIComponent(f.id)}/copy?fields=${encodeURIComponent(FIELDS)}`, { method: "POST", json: { name: "Copy of " + f.name } }),
   folder: (name, parent) => call(`/files?fields=${encodeURIComponent(FIELDS)}`, { method: "POST", json: { name, mimeType: FOLDER, parents: [parent] } }),
@@ -828,6 +828,7 @@ function renderChrome() {
   $("#view-toggle").classList.toggle("hidden", !listy);
   $("#empty-trash").classList.toggle("hidden", state.view !== "trash");
   $("#rescan").classList.toggle("hidden", state.view !== "duplicates");
+  $("#cleanup-history").classList.toggle("hidden", state.view !== "duplicates");
   $("#view-toggle .ms").textContent = state.grid ? "view_list" : "grid_view";
 
 }
@@ -1634,6 +1635,146 @@ function announceNewDuplicates() {
   toastTimer = setTimeout(() => t.classList.add("hidden"), 12000);
 }
 
+// ---------- Duplicate cleanup history ----------
+
+const historyPageSize = 50;
+const historyRequestOptions = () => ({ allowPrompt: false, signal: AbortSignal.timeout(15000) });
+let historyConnection;
+const historyDb = () => historyConnection ||= new Promise((resolve, reject) => {
+  const request = indexedDB.open("ckdrive-cleanup-history", 1);
+  request.onupgradeneeded = () => request.result.createObjectStore("files", { keyPath: ["account", "batch", "id"] });
+  request.onsuccess = () => {
+    const db = request.result;
+    db.onversionchange = () => { db.close(); historyConnection = null; };
+    resolve(db);
+  };
+  request.onerror = request.onblocked = () => reject(new Error("Couldn't open cleanup history"));
+}).catch(error => { historyConnection = null; throw error; });
+
+async function saveCleanupRecord(entry) {
+  const db = await historyDb();
+  await new Promise((resolve, reject) => {
+    const tx = db.transaction("files", "readwrite", { durability: "strict" });
+    tx.oncomplete = resolve;
+    tx.onabort = () => reject(new Error("Couldn't save cleanup history"));
+    tx.objectStore("files").put(entry);
+  });
+}
+
+async function readCleanupHistory(account, query, after) {
+  const db = await historyDb();
+  const range = IDBKeyRange.bound([account], after || [account, []], false, !!after);
+  return new Promise((resolve, reject) => {
+    const entries = [];
+    const request = db.transaction("files").objectStore("files").openCursor(range, "prev");
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      const cursor = request.result;
+      if (!cursor || entries.length > historyPageSize) { resolve(entries); return; }
+      const entry = cursor.value;
+      if (!query || [entry.name, entry.path, entry.keeper, entry.keeperPath, fmtWhen(entry.time)]
+        .some(value => value.toLowerCase().includes(query))) entries.push(entry);
+      cursor.continue();
+    };
+  });
+}
+
+async function cleanupAccount(options) {
+  const account = (await drive.about(options)).user?.emailAddress?.toLowerCase();
+  if (!account) throw new Error("Couldn't identify the Google Drive account for cleanup history");
+  return account;
+}
+
+async function restoreCleanupRecord(entry, options = historyRequestOptions()) {
+  if (await cleanupAccount(options) !== entry.account) throw new Error("Switch to the Google Drive account that moved this file");
+  const file = await drive.get(entry.id, options, "id,ownedByMe,trashed");
+  if (!file.ownedByMe) throw new Error("This file is no longer owned by this account");
+  if (file.trashed) await drive.patch(entry.id, { trashed: false }, { fields: "id" }, options);
+  await saveCleanupRecord({ ...entry, status: file.trashed ? "restored" : "in-drive" });
+  if (index.token) {
+    const catchUp = () => index.sync().catch(() => {});
+    if (index.syncing) index.syncing.then(catchUp, catchUp);
+    else catchUp();
+  }
+  return file.trashed ? "Restored to Drive" : "File is already in Drive";
+}
+
+async function showCleanupHistory() {
+  let account;
+  try { account = await cleanupAccount(historyRequestOptions()); }
+  catch (e) { if (e.code === 401) { showReconnect(); return; } throw e; }
+  const panel = document.createElement("div");
+  panel.innerHTML = `<input class="cleanup-search" type="search" aria-label="Search cleanup history" placeholder="Search name, folder, or kept copy">
+    <p class="cleanup-history-status" role="status"></p><div class="cleanup-history-files"></div>
+    <nav class="cleanup-history-pages" aria-label="History pages"></nav>`;
+  const input = $(".cleanup-search", panel), list = $(".cleanup-history-files", panel);
+  const status = $(".cleanup-history-status", panel), nav = $(".cleanup-history-pages", panel);
+  const pages = [null];
+  let seq = 0, timer, notice = "";
+  const date = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
+  const dialog = modal({ title: "Cleanup history", body: panel, wide: true, actions: [{ label: "Done" }],
+    onClose: () => { clearTimeout(timer); seq++; } });
+  async function render() {
+    const operation = ++seq;
+    status.textContent = "Loading history…";
+    list.replaceChildren(); nav.replaceChildren();
+    try {
+      const rows = await readCleanupHistory(account, input.value.trim().toLowerCase(), pages.at(-1));
+      if (operation !== seq) return;
+      status.textContent = notice || (rows.length ? "" : input.value.trim() ? "No matching files" : "No cleanup history on this device yet");
+      const visible = rows.slice(0, historyPageSize);
+      let currentBatch;
+      for (const entry of visible) {
+        if (entry.batch !== currentBatch) {
+          currentBatch = entry.batch;
+          const header = document.createElement("h3");
+          header.textContent = "Cleanup on " + date.format(entry.time);
+          list.append(header);
+        }
+        const item = document.createElement("div");
+        item.className = "cleanup-history-row";
+        const label = { pending: "Move not confirmed", trashed: "Moved to Trash", restored: "Restored", "in-drive": "In Drive" }[entry.status];
+        item.innerHTML = `<div class="grow"><strong>${esc(entry.name)}</strong><small>${esc(entry.path)}</small>
+          <small>Kept ${esc(entry.keeper)} · ${esc(entry.keeperPath)}</small><small>${esc(label)}</small></div>`;
+        if (entry.status === "trashed" || entry.status === "pending") {
+          const button = document.createElement("button");
+          button.className = "btn";
+          button.textContent = entry.status === "pending" ? "Check & restore" : "Restore";
+          button.setAttribute("aria-label", button.textContent + " " + entry.name);
+          button.onclick = async () => {
+            button.disabled = true;
+            try {
+              notice = await restoreCleanupRecord(entry);
+              if (dialog.root.isConnected) await render();
+            } catch (e) {
+              if (e.code === 401) showReconnect();
+              status.textContent = e.code === 404 ? "This file is no longer available in Drive" : e.message;
+              button.disabled = false;
+            }
+          };
+          item.append(button);
+        }
+        list.append(item);
+      }
+      function pageButton(text, click) {
+        const button = document.createElement("button");
+        button.className = "btn"; button.textContent = text; button.onclick = click;
+        nav.append(button);
+      }
+      if (pages.length > 1) pageButton("Previous", () => { pages.pop(); notice = ""; render(); });
+      if (rows.length > historyPageSize) pageButton("Next", () => {
+        const last = visible.at(-1);
+        pages.push([account, last.batch, last.id]); notice = ""; render();
+      });
+    } catch (error) {
+      if (operation === seq) status.textContent = error.message || "Couldn't read cleanup history";
+    }
+  }
+  input.oninput = () => { clearTimeout(timer); seq++; pages.length = 1; notice = ""; timer = setTimeout(render, 200); };
+  input.focus();
+  await render();
+}
+
 // ---------- Duplicates page ----------
 
 const keep = new Map();
@@ -1669,7 +1810,7 @@ async function cleanDuplicates(plan) {
     renderDuplicates();
     const protectedGroups = new Set(store.get("dupProtected", []));
     const keeperChecks = new Map();
-    const fields = "id,ownedByMe,trashed,md5Checksum,size";
+    const fields = "id,name,parents,ownedByMe,trashed,md5Checksum,size";
     const matches = (actual, copy) => actual.ownedByMe && actual.md5Checksum === copy.md5 && Number(actual.size) === copy.size;
     const requestOptions = () => ({
       allowPrompt: false,
@@ -1680,6 +1821,9 @@ async function cleanDuplicates(plan) {
       else if (error.code === 403) cleanup.issue ||= "Drive denied access to a file";
       return null;
     };
+    const account = await cleanupAccount(requestOptions());
+    const time = Date.now();
+    const batchId = time + "-" + crypto.randomUUID();
     for (let start = 0; start < plan.length; start += 4) {
       if (cleanup.controller.signal.aborted || cleanup.error) break;
       const batch = plan.slice(start, start + 4);
@@ -1706,9 +1850,16 @@ async function cleanDuplicates(plan) {
             return;
           }
           if (cleanup.controller.signal.aborted || cleanup.error) return;
+          const entry = { account, batch: batchId, time, id: copy.id, name: candidate.name || copy.name, path: index.path(candidate.parents || copy.parents),
+            keeper: kept.name || keeper.name, keeperPath: index.path(kept.parents || keeper.parents), status: "pending" };
+          try { await saveCleanupRecord(entry); }
+          catch (error) { cleanup.historyError = true; throw error; }
+          if (cleanup.controller.signal.aborted || cleanup.error) return;
           await drive.patch(copy.id, { trashed: true }, { fields: "id" }, requestOptions());
           index.recordTrashedCopy(copy.id);
           cleanup.moved++;
+          try { await saveCleanupRecord({ ...entry, status: "trashed" }); }
+          catch (error) { cleanup.historyError = true; throw error; }
         } catch (error) { recordFailure(error); }
       }));
       cleanup.checked += batch.length;
@@ -1716,7 +1867,7 @@ async function cleanDuplicates(plan) {
       if (progress) progress.textContent = cleanupProgress();
     }
     const { moved, already, total, error } = cleanup;
-    const prefix = cleanup.controller.signal.aborted ? "Stopped · " : error?.code === 401 ? "Sign-in expired · " :
+    const prefix = cleanup.controller.signal.aborted ? "Stopped · " : cleanup.historyError ? "Cleanup history could not be saved · " : error?.code === 401 ? "Sign-in expired · " :
       error ? "Drive request stopped responding or failed · " : "";
     const remaining = total - moved - already;
     duplicateCleanupResult = prefix + `Moved ${moved} to Trash` + (already ? ` · ${already} already in Trash` : "") +
@@ -1727,6 +1878,7 @@ async function cleanDuplicates(plan) {
   } catch (e) {
     duplicateCleanupResult = "Duplicate cleanup stopped: " + e.message;
     toast(duplicateCleanupResult);
+    if (e.code === 401) showReconnect();
   } finally {
     duplicateCleanup = null;
     index.emit();
@@ -1947,6 +2099,7 @@ function wire() {
     if (!await confirmBox("Empty trash?", "Everything in Trash will be deleted forever. This can't be undone.", "Delete forever")) return;
     await drive.emptyTrash(); state.items = []; renderList(); toast("Trash emptied");
   });
+  $("#cleanup-history").onclick = () => guard("Couldn't open cleanup history", showCleanupHistory);
   $("#rescan").onclick = () => duplicateCleanup ? toast("Finish or stop cleanup before rescanning") : guard("Couldn't scan Drive", () => index.rebuild());
 
   $("#new-btn").onclick = e => { e.stopPropagation(); const m = $("#new-menu"); const was = m.classList.contains("hidden"); hideMenus(); if (was) m.classList.remove("hidden"); };
