@@ -1456,6 +1456,7 @@ async function startUpload(files, parent = currentFolder()) {
       label: "Upload", primary: true, run: () => {
         if (!cands) return true;
         const go = cands.filter(c => !c.dup || forced.has(c));
+        if (go.some(c => c.title?.trim() === "")) return true;
         const skipped = cands.length - go.length;
         if (!go.length) { toast("Nothing uploaded: it's all already in your Drive"); return; }
         go.forEach(c => queue.push({ ...c, parent, sent: 0, done: false, error: null }));
@@ -1528,7 +1529,21 @@ async function startUpload(files, parent = currentFolder()) {
       if (c.file.type.startsWith("image/") && !c.preview && c.file.size < 40e6) c.preview = URL.createObjectURL(c.file);
       row.innerHTML = `<span class="ms ${c.dup ? "bad" : "good"}">${icon}</span>` +
         (c.preview ? `<img class="cthumb" src="${c.preview}" alt="">` : "") + `
-        <div class="info"><div class="n">${esc((c.path ? c.path + "/" : "") + c.name)}</div><small title="${esc(detail)}">${esc(detail)}</small></div>`;
+        <div class="info"><small>${esc((c.path ? c.path + "/" : "") + c.file.name)}</small>
+        <label class="upload-name">File name<input type="text" required><span></span></label>
+        <small title="${esc(detail)}">${esc(detail)}</small></div>`;
+      const dot = c.file.name.lastIndexOf(".");
+      const suffix = dot > 0 && dot < c.file.name.length - 1 ? c.file.name.slice(dot) : "";
+      const field = $(".upload-name input", row);
+      $(".upload-name span", row).textContent = suffix;
+      field.value = c.title ?? c.file.name.slice(0, c.file.name.length - suffix.length);
+      field.onfocus = () => field.select();
+      field.oninput = () => {
+        c.title = field.value;
+        c.name = c.title.trim() + suffix;
+        field.setCustomValidity(c.title.trim() ? "" : "Enter a file name");
+        refresh();
+      };
       if (c.dup) {
         const l = document.createElement("label");
         l.className = "switch";
@@ -1543,7 +1558,7 @@ async function startUpload(files, parent = currentFolder()) {
     const n = count();
     summary.textContent = n ? `${n} to upload` : "Nothing new to upload";
     upBtn.textContent = n ? "Upload" : "Done";
-    upBtn.disabled = false;
+    upBtn.disabled = cands.some(c => (!c.dup || forced.has(c)) && c.title?.trim() === "");
   };
   evaluate();
   // Keep trying while the window is open (3 s, 6 s, 12 s… up to every 30 s).

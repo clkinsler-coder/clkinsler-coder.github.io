@@ -233,7 +233,9 @@ tr.row:not(.sel) .check .box, .card:not(.sel) .check .box { font-variation-setti
 .cand { display: flex; align-items: center; gap: 12px; padding: 8px 0; border-bottom: 1px solid var(--border); }
 .cand:last-child { border-bottom: 0; }
 .cand .info { flex: 1; min-width: 0; }
-.cand .info .n { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cand .upload-name { display: flex; align-items: center; gap: 6px; margin: 5px 0; white-space: nowrap; }
+.cand .upload-name input { flex: 1; min-width: 0; }
+.cand .upload-name span { max-width: 35%; overflow: hidden; text-overflow: ellipsis; }
 .cand .info small { display: block; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cand.dup .info small { color: var(--danger); }
 .cand .ms.good { color: var(--ok); }
