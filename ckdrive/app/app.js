@@ -1510,7 +1510,15 @@ async function startUpload(files, parent = currentFolder()) {
     status.innerHTML = (note ? `<div class="note warn">${esc(note)}</div>` : "") +
       (dups ? `<div class="note warn"><b>${dups} already in your Drive.</b> They'll be skipped unless you switch them on.</div>`
         : checked ? `<div class="note">None of these are in your Drive yet.</div>` : "");
+    const active = document.activeElement;
+    const rowIndex = [...list.querySelectorAll(".upload-name input")].indexOf(active);
     draw(); refresh();
+    // A connection retry can redraw the rows while the user is typing.
+    if (rowIndex >= 0) {
+      const replacement = list.querySelectorAll(".upload-name input")[rowIndex];
+      replacement.focus();
+      replacement.setSelectionRange(active.selectionStart, active.selectionEnd, active.selectionDirection);
+    }
   };
   const draw = () => {
     list.innerHTML = "";
@@ -1561,6 +1569,9 @@ async function startUpload(files, parent = currentFolder()) {
     upBtn.disabled = cands.some(c => (!c.dup || forced.has(c)) && c.title?.trim() === "");
   };
   evaluate();
+  if (!cancelled && m.root === $("#modal-root").lastElementChild) {
+    $(".upload-name input", list)?.focus();
+  }
   // Keep trying while the window is open (3 s, 6 s, 12 s… up to every 30 s).
   for (let wait = 3000; note && !cancelled; wait = Math.min(wait * 2, 30000)) {
     await new Promise(res => setTimeout(res, wait));
