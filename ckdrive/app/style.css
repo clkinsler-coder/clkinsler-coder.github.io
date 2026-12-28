@@ -133,7 +133,7 @@ table.files tr.row { cursor: default; }
 table.files tr.row:hover { background: var(--surface-2); }
 table.files tr.row.sel { background: var(--primary-soft); }
 .name-cell { display: flex; align-items: center; gap: 12px; min-width: 0; }
-.name-cell span.n { overflow: hidden; text-overflow: ellipsis; }
+.name-cell span.n, .card .head .n { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .name-cell .tag { color: var(--muted); font-size: 16px; }
 .col-owner { width: 16%; } .col-mod { width: 16%; } .col-size { width: 10%; } .col-act { width: 56px; }
 
@@ -142,7 +142,7 @@ table.files tr.row.sel { background: var(--primary-soft); }
 .card { background: var(--surface-2); border-radius: 12px; padding: 4px 4px 10px; cursor: default; min-width: 0; }
 .card:hover { background: var(--surface-3); }
 .card .head { display: flex; align-items: center; gap: 8px; padding: 4px 4px 4px 10px; }
-.card .head .n { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.card .head .n { flex: 1; font-weight: 500; }
 .card .thumb { margin: 0 8px; aspect-ratio: 4/3; border-radius: 8px; background: var(--surface); display: grid; place-items: center; overflow: hidden; }
 .card .thumb img { width: 100%; height: 100%; object-fit: cover; }
 .card .thumb .ms { font-size: 56px; }
